@@ -108,6 +108,364 @@ namespace YY::Thunks
             }
         }
 
+        // CNG 的 RSA 密钥上限为 16384 位（2048 字节）。
+        // 限制该值同时保证 RsaModPow 内 scratch limb 计数不会发生 ULONG 溢出。
+        static constexpr ULONG kRsaMaxModulusBytes = 2048;
+
+        /// <summary>
+        /// 计算 Montgomery 乘法所需的 -n^-1 mod 2^32。
+        /// 仅供 RsaModPow 内部使用，要求 _uModulusLow（n 的最低位 limb）为奇数。
+        /// </summary>
+        /// <param name="_uModulusLow">模数 n 的最低位 32 位 limb，必须为奇数。</param>
+        /// <returns>满足 n * result ≡ -1 (mod 2^32) 的 32 位值。</returns>
+        static ULONG __fastcall RsaMontgomeryLowInv(_In_ ULONG _uModulusLow) noexcept
+        {
+            // n 为奇数，x = 1 已满足 n*x ≡ 1 (mod 2)；牛顿迭代 x = x * (2 - n*x) 每次使正确位数翻倍，
+            // 1 -> 2 -> 4 -> 8 -> 16 -> 32，共需 5 轮。
+            ULONG _uInv = 1;
+            for (ULONG _i = 0; _i != 5; ++_i)
+            {
+                _uInv *= 2u - _uModulusLow * _uInv;
+            }
+            // Montgomery 乘法需要的是 -n^-1 mod 2^32
+            return 0u - _uInv;
+        }
+
+        /// <summary>
+        /// 将 (high << (32 * _cLimbs)) + value 归约到 [0, modulus) 并原地写回 value。
+        /// 要求入参值小于 2 * modulus，因此最多只需减去一次 modulus。
+        /// </summary>
+        /// <param name="_pValue">输入输出 limb 数组（小端序），长度 _cLimbs。</param>
+        /// <param name="_pModulus">奇数模数的 limb 数组，长度 _cLimbs。</param>
+        /// <param name="_cLimbs">limb 个数，必须 &gt;= 1。</param>
+        /// <param name="_uHigh">超出 32 * _cLimbs 位的高位，来自 CIOS/倍加算法的进位（0 或 1）。</param>
+        /// <remarks>使用掩码选择而非分支比较，避免归约结果影响分支预测。</remarks>
+        static void __fastcall RsaReduceInPlace(
+            _Inout_updates_(_cLimbs) ULONG* _pValue,
+            _In_reads_(_cLimbs) const ULONG* _pModulus,
+            _In_ ULONG _cLimbs,
+            _In_ ULONG _uHigh) noexcept
+        {
+            // 先只算借位，不写回，用于常数时间选择是否减去 modulus
+            ULONG _uBorrow = 0;
+            for (ULONG _i = 0; _i != _cLimbs; ++_i)
+            {
+                const ULONG64 _uDiff = (ULONG64)_pValue[_i] - _pModulus[_i] - _uBorrow;
+                _uBorrow = (ULONG)(_uDiff >> 63);
+            }
+
+            // CIOS 与倍加算法保证待归约值 < 2 * modulus，因此最多减一次；
+            // _uHigh 为超出 32 * _cLimbs 位的高位，一旦非零则必然 >= modulus。
+            const ULONG _uMask = 0u - (ULONG)((_uHigh | (_uBorrow ^ 1u)) != 0);
+            const ULONG _uInvMask = ~_uMask;
+
+            _uBorrow = 0;
+            for (ULONG _i = 0; _i != _cLimbs; ++_i)
+            {
+                const ULONG64 _uDiff = (ULONG64)_pValue[_i] - _pModulus[_i] - _uBorrow;
+                _uBorrow = (ULONG)(_uDiff >> 63);
+                _pValue[_i] = ((ULONG)_uDiff & _uMask) | (_pValue[_i] & _uInvMask);
+            }
+        }
+
+        /// <summary>
+        /// CIOS（Coarsely Integrated Operand Scanning）Montgomery 乘法：
+        /// 计算 _pOutput = _pA * _pB * R^-1 mod modulus，R = 2^(32 * _cLimbs)。
+        /// 要求 _pA、_pB 均小于 modulus。
+        /// </summary>
+        /// <param name="_pOutput">输出 limb 数组，长度 _cLimbs；允许与 _pA 或 _pB 重叠，但不得与 _pModulus 重叠。</param>
+        /// <param name="_pA">乘数 A，长度 _cLimbs。</param>
+        /// <param name="_pB">乘数 B，长度 _cLimbs。</param>
+        /// <param name="_pModulus">奇数模数，长度 _cLimbs。</param>
+        /// <param name="_cLimbs">limb 个数，必须 &gt;= 1。</param>
+        /// <param name="_uModulusLowInv">由 RsaMontgomeryLowInv 计算的 -n^-1 mod 2^32。</param>
+        /// <param name="_pT">临时缓冲，长度至少 _cLimbs + 2，不得与输入输出重叠。</param>
+        static void __fastcall RsaMontgomeryMultiply(
+            _Out_writes_(_cLimbs) ULONG* _pOutput,
+            _In_reads_(_cLimbs) const ULONG* _pA,
+            _In_reads_(_cLimbs) const ULONG* _pB,
+            _In_reads_(_cLimbs) const ULONG* _pModulus,
+            _In_ ULONG _cLimbs,
+            _In_ ULONG _uModulusLowInv,
+            _Out_writes_(_cLimbs + 2) ULONG* _pT) noexcept
+        {
+            // 临时量 _pT 需要 _cLimbs + 2 个 limb 以容纳最高位进位
+            memset(_pT, 0, sizeof(ULONG) * (_cLimbs + 2));
+
+            for (ULONG _i = 0; _i != _cLimbs; ++_i)
+            {
+                const ULONG _uB = _pB[_i];
+
+                ULONG64 _uCarry = 0;
+                for (ULONG _j = 0; _j != _cLimbs; ++_j)
+                {
+                    _uCarry += (ULONG64)_pT[_j] + (ULONG64)_pA[_j] * _uB;
+                    _pT[_j] = (ULONG)_uCarry;
+                    _uCarry >>= 32;
+                }
+                _uCarry += _pT[_cLimbs];
+                _pT[_cLimbs] = (ULONG)_uCarry;
+                _pT[_cLimbs + 1] = (ULONG)(_uCarry >> 32);
+
+                // m = T[0] * n0' mod 2^32，使 T + m * n 的低 32 位恰好抵消为 0
+                const ULONG _uM = _pT[0] * _uModulusLowInv;
+                _uCarry = (ULONG64)_pT[0] + (ULONG64)_uM * _pModulus[0];
+                for (ULONG _j = 1; _j != _cLimbs; ++_j)
+                {
+                    _uCarry >>= 32;
+                    _uCarry += (ULONG64)_pT[_j] + (ULONG64)_uM * _pModulus[_j];
+                    _pT[_j - 1] = (ULONG)_uCarry;
+                }
+                _uCarry >>= 32;
+                _uCarry += _pT[_cLimbs];
+                _pT[_cLimbs - 1] = (ULONG)_uCarry;
+                _pT[_cLimbs] = _pT[_cLimbs + 1] + (ULONG)(_uCarry >> 32);
+                _pT[_cLimbs + 1] = 0;
+            }
+
+            const ULONG _uHigh = _pT[_cLimbs];
+            for (ULONG _i = 0; _i != _cLimbs; ++_i)
+            {
+                _pOutput[_i] = _pT[_i];
+            }
+            RsaReduceInPlace(_pOutput, _pModulus, _cLimbs, _uHigh);
+        }
+
+        /// <summary>
+        /// 计算 value = (2 * value) mod modulus，原地更新。
+        /// </summary>
+        /// <param name="_pValue">输入输出 limb 数组，长度 _cLimbs，要求入参小于 modulus。</param>
+        /// <param name="_pModulus">奇数模数，长度 _cLimbs。</param>
+        /// <param name="_cLimbs">limb 个数，必须 &gt;= 1。</param>
+        static void __fastcall RsaMontgomeryDoubleMod(
+            _Inout_updates_(_cLimbs) ULONG* _pValue,
+            _In_reads_(_cLimbs) const ULONG* _pModulus,
+            _In_ ULONG _cLimbs) noexcept
+        {
+            ULONG64 _uCarry = 0;
+            for (ULONG _i = 0; _i != _cLimbs; ++_i)
+            {
+                _uCarry += (ULONG64)_pValue[_i] << 1;
+                _pValue[_i] = (ULONG)_uCarry;
+                _uCarry >>= 32;
+            }
+            RsaReduceInPlace(_pValue, _pModulus, _cLimbs, (ULONG)_uCarry);
+        }
+
+        /// <summary>
+        /// 当 _uBit 为 1 时交换 _pA 与 _pB 的内容，为 0 时保持不变（掩码实现，无数据相关分支）。
+        /// </summary>
+        /// <param name="_pA">第一个 limb 数组，长度 _cLimbs。</param>
+        /// <param name="_pB">第二个 limb 数组，长度 _cLimbs。</param>
+        /// <param name="_cLimbs">limb 个数。</param>
+        /// <param name="_uBit">选择位，仅使用最低位。</param>
+        static void __fastcall RsaConditionalSwap(
+            _Inout_updates_(_cLimbs) ULONG* _pA,
+            _Inout_updates_(_cLimbs) ULONG* _pB,
+            _In_ ULONG _cLimbs,
+            _In_ ULONG _uBit) noexcept
+        {
+            // _uBit 仅取 0 或 1，扩展为全 0 / 全 1 掩码，避免数据相关分支泄漏指数位
+            const ULONG _uMask = 0u - (_uBit & 1u);
+            for (ULONG _i = 0; _i != _cLimbs; ++_i)
+            {
+                const ULONG _uDiff = (_pA[_i] ^ _pB[_i]) & _uMask;
+                _pA[_i] ^= _uDiff;
+                _pB[_i] ^= _uDiff;
+            }
+        }
+
+        /// <summary>
+        /// 将大端字节序数据转换为小端序 limb 数组（limb[0] 为最低 32 位）。
+        /// </summary>
+        /// <param name="_pLimbs">输出 limb 数组，长度 _cLimbs。</param>
+        /// <param name="_pData">输入大端字节数据，长度 _cLimbs * 4。</param>
+        /// <param name="_cLimbs">limb 个数。</param>
+        static void __fastcall RsaLoadBeLimbs(
+            _Out_writes_(_cLimbs) ULONG* _pLimbs,
+            _In_reads_bytes_(_cLimbs * sizeof(ULONG)) const BYTE* _pData,
+            _In_ ULONG _cLimbs) noexcept
+        {
+            // 大端字节序 -> 小端 limb 数组：limb[0] 对应数据末尾的 4 字节
+            for (ULONG _i = 0; _i != _cLimbs; ++_i)
+            {
+                const BYTE* _p = _pData + (_cLimbs - 1 - _i) * sizeof(ULONG);
+                _pLimbs[_i] = ((ULONG)_p[0] << 24)
+                    | ((ULONG)_p[1] << 16)
+                    | ((ULONG)_p[2] << 8)
+                    | (ULONG)_p[3];
+            }
+        }
+
+        /// <summary>
+        /// 将小端序 limb 数组转换为大端字节序数据。
+        /// </summary>
+        /// <param name="_pData">输出大端字节数据，长度 _cLimbs * 4。</param>
+        /// <param name="_pLimbs">输入 limb 数组，长度 _cLimbs。</param>
+        /// <param name="_cLimbs">limb 个数。</param>
+        static void __fastcall RsaStoreBeLimbs(
+            _Out_writes_bytes_(_cLimbs * sizeof(ULONG)) BYTE* _pData,
+            _In_reads_(_cLimbs) const ULONG* _pLimbs,
+            _In_ ULONG _cLimbs) noexcept
+        {
+            for (ULONG _i = 0; _i != _cLimbs; ++_i)
+            {
+                BYTE* _p = _pData + (_cLimbs - 1 - _i) * sizeof(ULONG);
+                const ULONG _uValue = _pLimbs[_i];
+                _p[0] = (BYTE)(_uValue >> 24);
+                _p[1] = (BYTE)(_uValue >> 16);
+                _p[2] = (BYTE)(_uValue >> 8);
+                _p[3] = (BYTE)_uValue;
+            }
+        }
+
+        /// <summary>
+        /// 比较两个等长大端无符号整数。
+        /// </summary>
+        /// <param name="_pLeft">左操作数，大端序，长度 _cbData。</param>
+        /// <param name="_pRight">右操作数，大端序，长度 _cbData。</param>
+        /// <param name="_cbData">字节数。</param>
+        /// <returns>_pLeft 小于 _pRight 返回 -1；相等返回 0；大于返回 1。</returns>
+        static int __fastcall RsaCompareBe(
+            _In_reads_bytes_(_cbData) const BYTE* _pLeft,
+            _In_reads_bytes_(_cbData) const BYTE* _pRight,
+            _In_ ULONG _cbData) noexcept
+        {
+            for (ULONG _i = 0; _i != _cbData; ++_i)
+            {
+                if (_pLeft[_i] != _pRight[_i])
+                {
+                    return _pLeft[_i] < _pRight[_i] ? -1 : 1;
+                }
+            }
+            return 0;
+        }
+
+        /// <summary>
+        /// 计算 RSA 无填充模幂 base^exponent mod modulus，输入输出均为定长大端字节。
+        /// 仅供 bcrypt fallback 的 BCRYPT_PAD_NONE 实现使用，不对外暴露符号。
+        /// 要求 base 小于 modulus（由调用方保证，本函数不校验大小关系）。
+        /// </summary>
+        /// <param name="_pModulus">奇数模数，长度必须为 4 的倍数且处于 64 ~ 2048 字节（512 ~ 16384 位）。</param>
+        /// <param name="_cbModulus">模数字节数，与底数/输出长度相同。</param>
+        /// <param name="_pExponent">大端指数，允许前导零；_cbExponent 为 0 时可为 nullptr，代表指数 0。</param>
+        /// <param name="_cbExponent">指数字节数，传 0 时结果为定长的大端 1。</param>
+        /// <param name="_pBase">大端底数，长度等于 _cbModulus。</param>
+        /// <param name="_pOutput">大端结果，长度等于 _cbModulus；允许与 _pBase/_pModulus/_pExponent 重叠（内部先复制输入）。</param>
+        /// <returns>
+        ///   STATUS_SUCCESS：成功，输出恒为 _cbModulus 字节的大端结果。
+        ///   STATUS_INVALID_PARAMETER：指针为空、模长非法或模数为偶数。
+        ///   STATUS_NO_MEMORY：临时缓冲区分配失败。
+        /// </returns>
+        /// <remarks>
+        ///   无全局状态，可在任意线程并发调用；内部 scratch 在返回前 SecureZeroMemory 清理。
+        ///   使用 Montgomery 阶梯 + 掩码条件交换，指数位不参与分支与内存寻址，
+        ///   但不保证底层乘法器的指令延迟完全常数时间，高安全场景请使用原生 CNG。
+        /// </remarks>
+        static NTSTATUS __fastcall RsaModPow(
+            _In_reads_bytes_(_cbModulus) const BYTE* _pModulus,
+            _In_ ULONG _cbModulus,
+            _In_reads_bytes_opt_(_cbExponent) const BYTE* _pExponent,
+            _In_ ULONG _cbExponent,
+            _In_reads_bytes_(_cbModulus) const BYTE* _pBase,
+            _Out_writes_bytes_(_cbModulus) BYTE* _pOutput) noexcept
+        {
+            if (_pModulus == nullptr || _pBase == nullptr || _pOutput == nullptr)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (_pExponent == nullptr && _cbExponent != 0)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            // 模长必须为 32 位 limb 的整数倍，且处于 CNG 支持的 512 ~ 16384 位区间
+            if (_cbModulus < 64 || (_cbModulus & 3u) != 0 || _cbModulus > kRsaMaxModulusBytes)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const ULONG _cLimbs = _cbModulus / sizeof(ULONG);
+
+            // scratch 布局：n(L) | r0(L) | r1(L) | base(L) | one(L) | R2(L) | t(L+2)
+            const ULONG _cScratchLimbs = _cLimbs * 7 + 2;
+            auto _pScratch = reinterpret_cast<ULONG*>(_malloca(_cScratchLimbs * sizeof(ULONG)));
+            if (_pScratch == nullptr)
+            {
+                return STATUS_NO_MEMORY;
+            }
+
+            ULONG* _pN = _pScratch;
+            ULONG* _pR0 = _pN + _cLimbs;
+            ULONG* _pR1 = _pR0 + _cLimbs;
+            ULONG* _pBaseLimbs = _pR1 + _cLimbs;
+            ULONG* _pOne = _pBaseLimbs + _cLimbs;
+            ULONG* _pR2 = _pOne + _cLimbs;
+            ULONG* _pT = _pR2 + _cLimbs;
+
+            NTSTATUS _Status = STATUS_SUCCESS;
+
+            do
+            {
+                RsaLoadBeLimbs(_pN, _pModulus, _cLimbs);
+                if ((_pN[0] & 1u) == 0)
+                {
+                    _Status = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+
+                RsaLoadBeLimbs(_pBaseLimbs, _pBase, _cLimbs);
+
+                const ULONG _uModulusLowInv = RsaMontgomeryLowInv(_pN[0]);
+
+                // R2 = (2^(32 * _cLimbs))^2 mod n = 2^(64 * _cLimbs) mod n：
+                // 从 1 开始连续做 64 * _cLimbs 次模 n 倍加（每次乘 2）。
+                memset(_pR2, 0, sizeof(ULONG) * _cLimbs);
+                _pR2[0] = 1;
+                for (ULONG _i = 0; _i != 64u * _cLimbs; ++_i)
+                {
+                    RsaMontgomeryDoubleMod(_pR2, _pN, _cLimbs);
+                }
+
+                // one = 1 的 Montgomery 表示（R mod n），作为阶梯初值
+                memset(_pOne, 0, sizeof(ULONG) * _cLimbs);
+                _pOne[0] = 1;
+                RsaMontgomeryMultiply(_pOne, _pOne, _pR2, _pN, _cLimbs, _uModulusLowInv, _pT);
+                memcpy(_pR0, _pOne, sizeof(ULONG) * _cLimbs);
+
+                // 将底数转换到 Montgomery 域
+                RsaMontgomeryMultiply(_pBaseLimbs, _pBaseLimbs, _pR2, _pN, _cLimbs, _uModulusLowInv, _pT);
+                memcpy(_pR1, _pBaseLimbs, sizeof(ULONG) * _cLimbs);
+
+                // 还原 normal 域常量 1，供最后退出 Montgomery 域使用
+                memset(_pOne, 0, sizeof(ULONG) * _cLimbs);
+                _pOne[0] = 1;
+
+                // Montgomery 阶梯：每比特固定 2 次模乘 + 2 次条件交换，与指数位取值无关。
+                // 不跳过前导零，保证指数位不影响内存访问与分支形状。
+                for (ULONG _i = 0; _i != _cbExponent; ++_i)
+                {
+                    const BYTE _bExponent = _pExponent[_i];
+                    for (ULONG _b = 0; _b != 8; ++_b)
+                    {
+                        const ULONG _uBit = (ULONG)((_bExponent >> (7 - _b)) & 1u);
+                        RsaConditionalSwap(_pR0, _pR1, _cLimbs, _uBit);
+                        RsaMontgomeryMultiply(_pR1, _pR0, _pR1, _pN, _cLimbs, _uModulusLowInv, _pT);
+                        RsaMontgomeryMultiply(_pR0, _pR0, _pR0, _pN, _cLimbs, _uModulusLowInv, _pT);
+                        RsaConditionalSwap(_pR0, _pR1, _cLimbs, _uBit);
+                    }
+                }
+
+                // 退出 Montgomery 域：MontMul(r0, 1) = r0 * R^-1 = base^exponent mod n
+                RsaMontgomeryMultiply(_pR0, _pR0, _pOne, _pN, _cLimbs, _uModulusLowInv, _pT);
+
+                RsaStoreBeLimbs(_pOutput, _pR0, _cLimbs);
+            } while (false);
+
+            SecureZeroMemory(_pScratch, _cScratchLimbs * sizeof(ULONG));
+            _freea(_pScratch);
+            return _Status;
+        }
+
         static bool __fastcall TryGetHashAlgInfo(
             _In_opt_z_ LPCWSTR _szHashAlgId,
             _Out_ ALG_ID* _puAlgId,
@@ -1988,6 +2346,232 @@ namespace YY::Thunks
         {
         };
 
+        /// <summary>
+        /// RSA 密钥材料视图。指针指向调用方提供的导出缓冲区内部，字节序已转换为大端。
+        /// </summary>
+        struct RsaKeyMaterial
+        {
+            /// <summary>模数，大端序，长度 cbModulus。</summary>
+            const BYTE* pModulus;
+            /// <summary>指数（公钥指数 e 或私有指数 d），大端序，长度 cbExponent。</summary>
+            const BYTE* pExponent;
+            /// <summary>模数字节数。</summary>
+            ULONG cbModulus;
+            /// <summary>指数字节数。</summary>
+            ULONG cbExponent;
+        };
+
+        // CNG 认可的 RSA 填充标志位：NONE（无填充）、PKCS1（v1.5）、OAEP。
+        // PSS 属签名专用，其余位未定义，实测原生 CNG 一律返回 STATUS_INVALID_PARAMETER。
+        static constexpr ULONG kRsaKnownPadFlags = BCRYPT_PAD_NONE | BCRYPT_PAD_PKCS1 | BCRYPT_PAD_OAEP;
+
+        /// <summary>
+        /// 计算指定模长对应的 CryptoAPI PRIVATEKEYBLOB 字节数。
+        /// </summary>
+        /// <param name="_cbModulus">模数字节数，必须是偶数且为 4 的倍数。</param>
+        /// <returns>PRIVATEKEYBLOB 所需总字节数（含 20 字节头）。</returns>
+        static ULONG __fastcall GetRsaPrivateBlobSize(_In_ ULONG _cbModulus) noexcept
+        {
+            // PRIVATEKEYBLOB 除 20 字节头（PUBLICKEYSTRUC + RSAPUBKEY）外，还包含：
+            //   modulus、privateExponent       各 cbModulus 字节
+            //   prime1、prime2、exponent1、exponent2、coefficient 各 cbModulus / 2 字节
+            // 合计 = 2 * cbModulus + 5 * (cbModulus / 2) = cbModulus * 9 / 2
+            return sizeof(_PRIVATEKEYBLOB) + _cbModulus * 9 / 2;
+        }
+
+        /// <summary>
+        /// 从 CryptoAPI 密钥句柄读取 RSA 位长。
+        /// PAD_NONE 与尺寸探测都以位长作为模长，导入路径必须补齐，否则会按 0 长度处理。
+        /// </summary>
+        /// <param name="_hKey">CryptoAPI 的 RSA 密钥句柄。</param>
+        /// <param name="_puBitLength">成功时接收位长（如 1024）；失败时内容不变。</param>
+        /// <returns>true：读取成功；false：句柄无效或 CryptoAPI 未给出 KP_KEYLEN，调用方应视为导入失败。</returns>
+        static bool __fastcall TryGetRsaKeyBitLength(_In_ HCRYPTKEY _hKey, _Out_ ULONG* _puBitLength) noexcept
+        {
+            if (_hKey == NULL || _puBitLength == nullptr)
+            {
+                return false;
+            }
+
+            ULONG _uKeyBits = 0;
+            DWORD _cbKeyBits = static_cast<DWORD>(sizeof(_uKeyBits));
+            if (!CryptGetKeyParam(_hKey, KP_KEYLEN, reinterpret_cast<PBYTE>(&_uKeyBits), &_cbKeyBits, 0))
+            {
+                return false;
+            }
+
+            *_puBitLength = _uKeyBits;
+            return true;
+        }
+
+        /// <summary>
+        /// 从 CryptoAPI 密钥句柄导出公钥材料（模数与公钥指数），并将模数原地转换为大端序。
+        /// 公钥句柄与私钥句柄都可用于导出各自的公钥部分。
+        /// </summary>
+        /// <param name="_hKey">CryptoAPI 的 RSA 密钥句柄，必须支持 PUBLICKEYBLOB 导出。</param>
+        /// <param name="_pBlobBuffer">
+        ///   供 CryptExportKey 写入 PUBLICKEYBLOB 的缓冲区，长度至少为
+        ///   sizeof(_PUBLICKEYBLOB) + 模长（16384 位密钥为 2068 字节）。
+        /// </param>
+        /// <param name="_cbBlobBuffer">_pBlobBuffer 的字节数。</param>
+        /// <param name="_pExponentBuffer">接收大端公钥指数的缓冲区，长度至少 sizeof(DWORD)（pubexp 最大 4 字节）。</param>
+        /// <param name="_pMaterial">成功时回填模数与指数视图，指针指向上述两个缓冲区。</param>
+        /// <returns>
+        ///   STATUS_SUCCESS：导出成功。
+        ///   STATUS_INVALID_PARAMETER：指针为空，或 blob 的 magic/bitlen 非法。
+        ///   STATUS_BUFFER_TOO_SMALL：_cbBlobBuffer 不足。
+        ///   其他错误码：CryptExportKey 失败的映射结果（如密钥不可导出）。
+        /// </returns>
+        /// <remarks>
+        ///   本函数只读句柄，不修改 CryptoAPI 密钥状态，可在任意线程并发调用。
+        ///   返回的指针仅在对应缓冲区有效期内有效，不另行分配内存。
+        /// </remarks>
+        static NTSTATUS __fastcall ExportRsaPublicKeyMaterial(
+            _In_ HCRYPTKEY _hKey,
+            _Out_writes_bytes_(_cbBlobBuffer) BYTE* _pBlobBuffer,
+            _In_ ULONG _cbBlobBuffer,
+            _Out_writes_bytes_(sizeof(DWORD)) BYTE* _pExponentBuffer,
+            _Out_ RsaKeyMaterial* _pMaterial) noexcept
+        {
+            if (_hKey == NULL || _pBlobBuffer == nullptr || _pExponentBuffer == nullptr || _pMaterial == nullptr)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            DWORD _cbBlob = 0;
+            if (!CryptExportKey(_hKey, NULL, PUBLICKEYBLOB, 0, nullptr, &_cbBlob))
+            {
+                return BCryptAlgorithm::CryptoErrorToNTStatus(GetLastError());
+            }
+
+            if (_cbBlob > _cbBlobBuffer)
+            {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+
+            if (!CryptExportKey(_hKey, NULL, PUBLICKEYBLOB, 0, _pBlobBuffer, &_cbBlob))
+            {
+                return BCryptAlgorithm::CryptoErrorToNTStatus(GetLastError());
+            }
+
+            if (_cbBlob < sizeof(_PUBLICKEYBLOB))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            auto _pBlob = reinterpret_cast<_PUBLICKEYBLOB*>(_pBlobBuffer);
+            // 0x31415352 即 "RSA1"，CryptoAPI 的公钥 BLOB magic
+            if (_pBlob->magic != 0x31415352 || _pBlob->bitlen == 0 || (_pBlob->bitlen & 63) != 0)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const ULONG _cbModulus = _pBlob->bitlen / 8;
+            if (_cbBlob < sizeof(_PUBLICKEYBLOB) + _cbModulus)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            // CryptoAPI 的 modulus 为小端序，RsaModPow 需要大端序，原地反转即可
+            auto _pModulus = _pBlobBuffer + sizeof(_PUBLICKEYBLOB);
+            MoveAndReverse(_pModulus, _pModulus, _cbModulus);
+
+            const ULONG _cbExponent = GetBCryptPublicExpLength(_pBlob->pubexp);
+            for (ULONG _i = 0; _i != _cbExponent; ++_i)
+            {
+                _pExponentBuffer[_i] = (BYTE)(_pBlob->pubexp >> (8 * (_cbExponent - 1 - _i)));
+            }
+
+            _pMaterial->pModulus = _pModulus;
+            _pMaterial->cbModulus = _cbModulus;
+            _pMaterial->pExponent = _pExponentBuffer;
+            _pMaterial->cbExponent = _cbExponent;
+            return STATUS_SUCCESS;
+        }
+
+        /// <summary>
+        /// 从 CryptoAPI 密钥句柄导出私钥材料（模数与私有指数 d），并原地转换为大端序。
+        /// 只有包含私有部分的句柄才能导出成功；仅公钥句柄会返回 STATUS_INVALID_PARAMETER。
+        /// </summary>
+        /// <param name="_hKey">CryptoAPI 的 RSA 密钥句柄。</param>
+        /// <param name="_pBlobBuffer">
+        ///   供 CryptExportKey 写入 PRIVATEKEYBLOB 的缓冲区，长度至少为 GetRsaPrivateBlobSize(模长)
+        ///   （16384 位密钥为 9236 字节）。
+        /// </param>
+        /// <param name="_cbBlobBuffer">_pBlobBuffer 的字节数。</param>
+        /// <param name="_pMaterial">成功时回填模数与私有指数视图，指针指向 _pBlobBuffer 内部。</param>
+        /// <returns>
+        ///   STATUS_SUCCESS：导出成功。
+        ///   STATUS_INVALID_PARAMETER：指针为空、句柄不含私有部分，或 blob 的 magic/bitlen 非法。
+        ///   STATUS_BUFFER_TOO_SMALL：_cbBlobBuffer 不足。
+        ///   其他错误码：第二次 CryptExportKey 失败的映射结果。
+        /// </returns>
+        /// <remarks>
+        ///   "不含私有部分"用第一次 CryptExportKey(PRIVATEKEYBLOB) 是否成功来判定，
+        ///   这样公钥句柄与原生 CNG 一样无法用于私钥运算，且不泄漏内部实现细节。
+        ///   缓冲区在返回前由调用方负责清零（含私有指数）。
+        /// </remarks>
+        static NTSTATUS __fastcall ExportRsaPrivateKeyMaterial(
+            _In_ HCRYPTKEY _hKey,
+            _Out_writes_bytes_(_cbBlobBuffer) BYTE* _pBlobBuffer,
+            _In_ ULONG _cbBlobBuffer,
+            _Out_ RsaKeyMaterial* _pMaterial) noexcept
+        {
+            if (_hKey == NULL || _pBlobBuffer == nullptr || _pMaterial == nullptr)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            DWORD _cbBlob = 0;
+            if (!CryptExportKey(_hKey, NULL, PRIVATEKEYBLOB, 0, nullptr, &_cbBlob))
+            {
+                // 只有公钥部分时这里就会失败，调用方据此判定“不支持公钥解密”
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            if (_cbBlob > _cbBlobBuffer)
+            {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+
+            if (!CryptExportKey(_hKey, NULL, PRIVATEKEYBLOB, 0, _pBlobBuffer, &_cbBlob))
+            {
+                return BCryptAlgorithm::CryptoErrorToNTStatus(GetLastError());
+            }
+
+            if (_cbBlob < sizeof(_PRIVATEKEYBLOB))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            auto _pBlob = reinterpret_cast<_PRIVATEKEYBLOB*>(_pBlobBuffer);
+            // 0x32415352 即 "RSA2"，CryptoAPI 的私钥 BLOB magic
+            if (_pBlob->magic != 0x32415352 || _pBlob->bitlen == 0 || (_pBlob->bitlen & 63) != 0)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const ULONG _cbModulus = _pBlob->bitlen / 8;
+            if (_cbBlob < GetRsaPrivateBlobSize(_cbModulus))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            // CryptoAPI 的 modulus、privateExponent 均为小端序，原地反转为大端序
+            auto _pModulus = _pBlobBuffer + sizeof(_PRIVATEKEYBLOB);
+            MoveAndReverse(_pModulus, _pModulus, _cbModulus);
+
+            // privateExponent 是 PRIVATEKEYBLOB 的最后一个字段
+            auto _pPrivateExponent = _pBlobBuffer + sizeof(_PRIVATEKEYBLOB) + _cbModulus + _cbModulus / 2 * 5;
+            MoveAndReverse(_pPrivateExponent, _pPrivateExponent, _cbModulus);
+
+            _pMaterial->pModulus = _pModulus;
+            _pMaterial->cbModulus = _cbModulus;
+            _pMaterial->pExponent = _pPrivateExponent;
+            _pMaterial->cbExponent = _cbModulus;
+            return STATUS_SUCCESS;
+        }
+
         struct BCryptKeyPair : public BCryptKey
         {
             ULONG uBitLength = 0;
@@ -2052,6 +2636,187 @@ namespace YY::Thunks
                 return STATUS_SUCCESS;
             }
 
+            /// <summary>
+            /// RSA BCRYPT_PAD_NONE 加密：对输入做裸模幂 c = m^e mod n。
+            /// 校验顺序与 *pcbResult 的写入行为对齐原生 CNG（见 Specs §3.2.1）。
+            /// </summary>
+            /// <param name="_pInput">待加密的大端明文块；cbInput 大于模长时只使用前「模长」字节（对齐 CNG）。</param>
+            /// <param name="_cbInput">输入字节数。</param>
+            /// <param name="_pOutput">输出缓冲区；为 nullptr 时只回填所需大小。</param>
+            /// <param name="_cbOutput">输出缓冲区字节数。</param>
+            /// <param name="_pcbResult">返回实际（或所需）输出字节数；为 nullptr 时返回 STATUS_INVALID_PARAMETER。</param>
+            /// <returns>
+            ///   STATUS_SUCCESS：成功（pOutput 为 nullptr 时为尺寸探测成功）。
+            ///   STATUS_INVALID_PARAMETER：_pcbResult/_pInput 为空、_cbInput 小于模长，或输入值不小于模数。
+            ///   STATUS_BUFFER_TOO_SMALL：_cbOutput 小于模长。
+            ///   STATUS_NO_MEMORY：临时缓冲区分配失败。
+            ///   其他错误码：公钥材料导出失败（如密钥不可导出）。
+            /// </returns>
+            /// <remarks>
+            ///   原生 CNG 在校验输入前就把 *pcbResult 写为模长，此处保持一致；
+            ///   pPaddingInfo、pIV、cbIV 在无填充模式下被忽略。可在任意线程并发调用。
+            /// </remarks>
+            NTSTATUS WINAPI EncryptPadNone(
+                _In_reads_bytes_opt_(_cbInput)                    PUCHAR   _pInput,
+                _In_                                        ULONG   _cbInput,
+                _Out_writes_bytes_to_opt_(_cbOutput, *_pcbResult) PUCHAR   _pOutput,
+                _In_                                        ULONG   _cbOutput,
+                _Out_                                       ULONG* _pcbResult) noexcept
+            {
+                if (_pcbResult == nullptr)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                const ULONG _cbModulus = uBitLength / 8;
+
+                // CNG 在校验任何输入参数之前就已写入模长
+                *_pcbResult = _cbModulus;
+                if (_pOutput == nullptr)
+                {
+                    return STATUS_SUCCESS;
+                }
+
+                // 实测 CNG：输出缓冲区不足的判定早于输入指针/长度/数值校验
+                if (_cbOutput < _cbModulus)
+                {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+
+                if (_pInput == nullptr)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                // CNG 允许 cbInput 大于模长，此时只取前「模长」字节，多余尾字节被忽略
+                if (_cbInput < _cbModulus)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                const ULONG _cbBlobBuffer = sizeof(_PUBLICKEYBLOB) + _cbModulus;
+                auto _pBlobBuffer = reinterpret_cast<PBYTE>(_malloca(_cbBlobBuffer));
+                if (_pBlobBuffer == nullptr)
+                {
+                    return STATUS_NO_MEMORY;
+                }
+
+                BYTE _PublicExpBuffer[sizeof(DWORD)];
+                RsaKeyMaterial _Material;
+                auto _Status = ExportRsaPublicKeyMaterial(hKey, _pBlobBuffer, _cbBlobBuffer, _PublicExpBuffer, &_Material);
+                if (_Status >= 0)
+                {
+                    // 原生 CNG 要求裸模幂的底数小于模数，否则返回 STATUS_INVALID_PARAMETER
+                    if (RsaCompareBe(_pInput, _Material.pModulus, _cbModulus) >= 0)
+                    {
+                        _Status = STATUS_INVALID_PARAMETER;
+                    }
+                    else
+                    {
+                        _Status = RsaModPow(_Material.pModulus, _Material.cbModulus, _Material.pExponent, _Material.cbExponent, _pInput, _pOutput);
+                    }
+                }
+                else if (_Status == STATUS_BUFFER_TOO_SMALL)
+                {
+                    // 缓冲区由本函数按 uBitLength 精确分配，不应发生；出现即视为密钥对象不一致
+                    _Status = STATUS_INVALID_PARAMETER;
+                }
+
+                SecureZeroMemory(_pBlobBuffer, _cbBlobBuffer);
+                _freea(_pBlobBuffer);
+                return _Status;
+            }
+
+            /// <summary>
+            /// RSA BCRYPT_PAD_NONE 解密：对输入做裸模幂 m = c^d mod n。
+            /// 只有包含私有部分的密钥句柄可用；公钥句柄返回 STATUS_INVALID_PARAMETER（对齐原生 CNG）。
+            /// </summary>
+            /// <param name="_pInput">待解密的定长大端密文块；cbInput 大于模长时只使用前「模长」字节。</param>
+            /// <param name="_cbInput">输入字节数。</param>
+            /// <param name="_pOutput">输出缓冲区；为 nullptr 时只回填所需大小。</param>
+            /// <param name="_cbOutput">输出缓冲区字节数；不足时返回 STATUS_INVALID_PARAMETER（对齐原生 CNG，而非 BUFFER_TOO_SMALL）。</param>
+            /// <param name="_pcbResult">返回实际（或所需）输出字节数；为 nullptr 时返回 STATUS_INVALID_PARAMETER。</param>
+            /// <returns>
+            ///   STATUS_SUCCESS：成功（pOutput 为 nullptr 时为尺寸探测成功）。
+            ///   STATUS_INVALID_PARAMETER：_pcbResult/_pInput 为空、_cbInput 小于模长、输入值不小于模数、
+            ///     句柄不含私有部分，或 _cbOutput 小于模长。
+            ///   STATUS_NO_MEMORY：临时缓冲区分配失败。
+            /// </returns>
+            /// <remarks>
+            ///   原生 CNG 在输入校验失败时把 *pcbResult 写为 0，通过输入校验后写为模长，此处保持一致。
+            ///   私有指数使用前会先导出到临时缓冲区，返回前通过 SecureZeroMemory 清理。
+            /// </remarks>
+            NTSTATUS WINAPI DecryptPadNone(
+                _In_reads_bytes_opt_(_cbInput)                    PUCHAR   _pInput,
+                _In_                                        ULONG   _cbInput,
+                _Out_writes_bytes_to_opt_(_cbOutput, *_pcbResult) PUCHAR   _pOutput,
+                _In_                                        ULONG   _cbOutput,
+                _Out_                                       ULONG* _pcbResult) noexcept
+            {
+                if (_pcbResult == nullptr)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                const ULONG _cbModulus = uBitLength / 8;
+
+                // CNG 先清零，输入校验通过后才写入模长
+                *_pcbResult = 0;
+                if (_pInput == nullptr)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                if (_cbInput < _cbModulus)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                if (_pOutput == nullptr)
+                {
+                    *_pcbResult = _cbModulus;
+                    return STATUS_SUCCESS;
+                }
+
+                *_pcbResult = _cbModulus;
+
+                const ULONG _cbBlobBuffer = GetRsaPrivateBlobSize(_cbModulus);
+                auto _pBlobBuffer = reinterpret_cast<PBYTE>(_malloca(_cbBlobBuffer));
+                if (_pBlobBuffer == nullptr)
+                {
+                    return STATUS_NO_MEMORY;
+                }
+
+                RsaKeyMaterial _Material;
+                auto _Status = ExportRsaPrivateKeyMaterial(hKey, _pBlobBuffer, _cbBlobBuffer, &_Material);
+                if (_Status >= 0)
+                {
+                    if (RsaCompareBe(_pInput, _Material.pModulus, _cbModulus) >= 0)
+                    {
+                        _Status = STATUS_INVALID_PARAMETER;
+                    }
+                    else if (_cbOutput < _cbModulus)
+                    {
+                        // 实测 CNG 对解密输出缓冲区不足返回 INVALID_PARAMETER，而不是 BUFFER_TOO_SMALL
+                        _Status = STATUS_INVALID_PARAMETER;
+                    }
+                    else
+                    {
+                        _Status = RsaModPow(_Material.pModulus, _Material.cbModulus, _Material.pExponent, _Material.cbExponent, _pInput, _pOutput);
+                    }
+                }
+                else if (_Status == STATUS_BUFFER_TOO_SMALL)
+                {
+                    // 缓冲区由本函数按 uBitLength 精确分配，不应发生；出现即视为密钥对象不一致
+                    _Status = STATUS_INVALID_PARAMETER;
+                }
+
+                // 私钥指数就在该缓冲区里，必须清零后再释放
+                SecureZeroMemory(_pBlobBuffer, _cbBlobBuffer);
+                _freea(_pBlobBuffer);
+                return _Status;
+            }
+
             NTSTATUS WINAPI Encrypt(
                 _In_reads_bytes_opt_(_cbInput)                    PUCHAR   _pInput,
                 _In_                                        ULONG   _cbInput,
@@ -2063,22 +2828,40 @@ namespace YY::Thunks
                 _Out_                                       ULONG* _pcbResult,
                 _In_                                        ULONG   _fFlags) override
             {
-                BOOL _bFinal = FALSE;
-                if (_fFlags == BCRYPT_PAD_NONE)
+                if (_pcbResult == nullptr)
                 {
+                    return STATUS_INVALID_PARAMETER;
+                }
 
-                }
-                else if (_fFlags == BCRYPT_PAD_PKCS1)
+                // 实测 CNG：非法 Flags（PSS 属签名专用，其余位未定义）先写 *pcbResult = 0 再返回 INVALID_PARAMETER
+                if ((_fFlags & ~(kRsaKnownPadFlags)) != 0)
                 {
-                    _bFinal = TRUE;
+                    *_pcbResult = 0;
+                    return STATUS_INVALID_PARAMETER;
                 }
-                else
+
+                // 实测 CNG：PKCS1 与 OAEP 同时置位属冲突，先写 *pcbResult = 模长 再返回 INVALID_PARAMETER
+                if ((_fFlags & (BCRYPT_PAD_PKCS1 | BCRYPT_PAD_OAEP)) == (BCRYPT_PAD_PKCS1 | BCRYPT_PAD_OAEP))
                 {
+                    *_pcbResult = uBitLength / 8;
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                // 实测 CNG：Flags == 0 与「包含 BCRYPT_PAD_NONE 位」的组合同样按裸模幂处理
+                if (_fFlags == 0 || (_fFlags & BCRYPT_PAD_NONE) != 0)
+                {
+                    return EncryptPadNone(_pInput, _cbInput, _pOutput, _cbOutput, _pcbResult);
+                }
+
+                if ((_fFlags & BCRYPT_PAD_OAEP) != 0)
+                {
+                    // CryptoAPI 无法表达 OAEP；先按原生成功路径回填模长，再报告不支持
+                    *_pcbResult = uBitLength / 8;
                     return STATUS_NOT_SUPPORTED;
                 }
 
                 auto _cbOutputBufferNeed = _cbInput;
-                if (!CryptEncrypt(hKey, NULL, _bFinal, 0, nullptr, &_cbOutputBufferNeed, 0))
+                if (!CryptEncrypt(hKey, NULL, TRUE, 0, nullptr, &_cbOutputBufferNeed, 0))
                 {
                     const auto _lStatus = GetLastError();
                     if (_pOutput == nullptr && NTE_BAD_LEN == _lStatus)
@@ -2112,7 +2895,7 @@ namespace YY::Thunks
                     memcpy(_pOutput, _pInput, _cbInput);
                 }
 
-                if (!CryptEncrypt(hKey, NULL, _bFinal, 0, _pOutput, &_cbInput, _cbOutput))
+                if (!CryptEncrypt(hKey, NULL, TRUE, 0, _pOutput, &_cbInput, _cbOutput))
                 {
                     return BCryptAlgorithm::CryptoErrorToNTStatus(GetLastError());
                 }
@@ -2132,17 +2915,34 @@ namespace YY::Thunks
                 _Out_                                       ULONG* _pcbResult,
                 _In_                                        ULONG _fFlags) override
             {
-                BOOL _bFinal = FALSE;
-                if (_fFlags == BCRYPT_PAD_NONE)
+                if (_pcbResult == nullptr)
                 {
+                    return STATUS_INVALID_PARAMETER;
+                }
 
-                }
-                else if (_fFlags == BCRYPT_PAD_PKCS1)
+                // 与加密侧一致：非法 Flags 先写 *pcbResult = 0 再返回 INVALID_PARAMETER
+                if ((_fFlags & ~(kRsaKnownPadFlags)) != 0)
                 {
-                    _bFinal = TRUE;
+                    *_pcbResult = 0;
+                    return STATUS_INVALID_PARAMETER;
                 }
-                else
+
+                // 与加密侧一致：PKCS1 与 OAEP 同时置位属冲突，先写 *pcbResult = 0 再返回 INVALID_PARAMETER
+                if ((_fFlags & (BCRYPT_PAD_PKCS1 | BCRYPT_PAD_OAEP)) == (BCRYPT_PAD_PKCS1 | BCRYPT_PAD_OAEP))
                 {
+                    *_pcbResult = 0;
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                if (_fFlags == 0 || (_fFlags & BCRYPT_PAD_NONE) != 0)
+                {
+                    return DecryptPadNone(_pInput, _cbInput, _pOutput, _cbOutput, _pcbResult);
+                }
+
+                if ((_fFlags & BCRYPT_PAD_OAEP) != 0)
+                {
+                    // 实测 CNG 在 OAEP 下先写 0；CryptoAPI 无法表达 OAEP，报告不支持
+                    *_pcbResult = 0;
                     return STATUS_NOT_SUPPORTED;
                 }
 
@@ -2164,7 +2964,7 @@ namespace YY::Thunks
                 }
 
                 memcpy(_pOutput, _pInput, _cbInput);
-                if (!CryptDecrypt(hKey, NULL, _bFinal, 0, _pOutput, &_cbInput))
+                if (!CryptDecrypt(hKey, NULL, TRUE, 0, _pOutput, &_cbInput))
                 {
                     const auto _uLastError = GetLastError();
                     return BCryptAlgorithm::CryptoErrorToNTStatus(_uLastError);
@@ -2615,10 +3415,14 @@ namespace YY::Thunks
                         if (!CryptImportKey(hProv, reinterpret_cast<const BYTE*>(_pLegacyBlob), _cbLegacyBlob, _hNativeImportKey, CRYPT_EXPORTABLE, &_pKeyPair->hKey))
                         {
                             _Status = BCryptAlgorithm::CryptoErrorToNTStatus(GetLastError());
+                            // 临时 BLOB 内含公钥材料，释放前统一清零，避免残留密钥数据
+                            SecureZeroMemory(_pLegacyBlob, _cbLegacyBlob);
                             _freea(_pLegacyBlob);
                             break;
                         }
 
+                        // 临时 BLOB 内含公钥材料，释放前统一清零，避免残留密钥数据
+                        SecureZeroMemory(_pLegacyBlob, _cbLegacyBlob);
                         _freea(_pLegacyBlob);
                         _Status = STATUS_SUCCESS;
                         break;
@@ -2735,15 +3539,29 @@ namespace YY::Thunks
                         if (!CryptImportKey(hProv, reinterpret_cast<const BYTE*>(_pLegacyBlob), _cbLegacyBlob, _hNativeImportKey, CRYPT_EXPORTABLE, &_pKeyPair->hKey))
                         {
                             _Status = BCryptAlgorithm::CryptoErrorToNTStatus(GetLastError());
+                            // 临时 BLOB 内含完整私钥材料，释放前必须清零
+                            SecureZeroMemory(_pLegacyBlob, _cbLegacyBlob);
                             _freea(_pLegacyBlob);
                             break;
                         }
 
+                        // 临时 BLOB 内含完整私钥材料，释放前必须清零
+                        SecureZeroMemory(_pLegacyBlob, _cbLegacyBlob);
                         _freea(_pLegacyBlob);
                         _Status = STATUS_SUCCESS;
                         break;
                     }
                 } while (false);
+
+                if (_Status >= 0)
+                {
+                    // 导入路径不像 GenerateKeyPair 那样记录位长，而尺寸探测与 PAD_NONE 都需要模长，
+                    // 因此统一从底层 CryptoAPI 密钥补齐（公钥、私钥 Blob 均适用）。
+                    if (!TryGetRsaKeyBitLength(_pKeyPair->hKey, &_pKeyPair->uBitLength))
+                    {
+                        _Status = STATUS_INVALID_PARAMETER;
+                    }
+                }
 
                 if (_Status < 0)
                 {
@@ -3988,6 +4806,14 @@ namespace YY::Thunks
         }
 
         _pKeyPair->hKey = _hLegacyKey;
+        // 该路径同样直接构造密钥对象，必须补齐位长，PAD_NONE 与尺寸探测都依赖它
+        if (!TryGetRsaKeyBitLength(_pKeyPair->hKey, &_pKeyPair->uBitLength))
+        {
+            _pKeyPair->Release();
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+
         *phKey = reinterpret_cast<BCRYPT_KEY_HANDLE>(_pKeyPair);
         return TRUE;
     }

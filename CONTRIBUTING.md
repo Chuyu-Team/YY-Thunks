@@ -63,16 +63,24 @@
   - **Microsoft 原生 C++ MSTest 不提供 `Assert::Inconclusive`**（那是 .NET 侧 API）。需要表达「环境不满足，跳过本用例」时，用 `Logger::WriteMessage(L"..."); return;` 并配 `TEST_METHOD_CLEANUP` 复位状态。
   - `Assert::AreEqual` 对类型敏感，缺少对应重载时会报 `C2665`。比较不同宽度的整数（`ULONG` / `DWORD` / `DWORD_PTR` / `KAFFINITY`）时必须显式转型到同一类型，例如 `Assert::AreEqual(DWORD(ERROR_INVALID_PARAMETER), DWORD(::GetLastError()))`。
 - 默认流程：先运行新增单元测试，通过后再扩展到其他受影响测试。
+- 测试运行方式（本仓库实测）：先用 MSBuild 构建 `src/YY_Thunks.sln`，再执行 `vstest.console.exe src\x64\Release\YY-Thunks.UnitTest.dll /Platform:x64`（x86 同理用 `src\Release\...dll /Platform:x86`），可用 `/TestCaseFilter:FullyQualifiedName~<关键字>` 只跑新增用例。
+  - **x86 Debug 程序集无法在 vstest 宿主加载**（启用 ASan 的 Debug 程序集，报 `Failed to load the test assembly or its dependencies`），属既有环境限制，与用例内容无关；需要跑 x86 用例请用 x86 Release。
+  - 基线已知失败：`obj模式可链接性` / `lib模式可链接性` 需要 `objs` 产物与 `LibMaker.exe`，本地未生成时会失败，不要当作回归。
 - 测试覆盖：新增 fallback 需要同时覆盖可链接性/导出存在性与核心行为路径。
 - **强制 fallback 守卫**：单测工程定义 `__YY_Thunks_Unit_Test`，为每个 thunk 生成 `bool YY::Thunks::aways_null_try_get_<ApiName>`。测试类声明成员 `AwaysNullGuard Guard;` 并在构造函数中 `Guard |= YY::Thunks::aways_null_try_get_<ApiName>;`，即可让 `try_get_<ApiName>()` 恒返回 `nullptr`，从而在现代 Windows 上真实执行 fallback 分支。
   - 新增 thunk 必须使用该守卫编写 fallback 测试，不得依赖“当前系统版本恰好低于门槛”这种环境条件。
-  - **必须显式断言守卫生效**：在每个 `TEST_CLASS` 的 `TEST_METHOD_INITIALIZE` 中断言 `YY::Thunks::aways_null_try_get_<ApiName> == true`。若某用例遗漏 `Guard |= ...`，测试会**静默测到原生 API**：在 Win11 上原生行为可能与 fallback 期望恰好一致，用例假通过；只有换到旧系统才会失败。此断言把这种风险转为即时失败。
+  - **必须显式断言守卫生效**：在用例内（或 `TEST_CLASS` 构造函数/`TEST_METHOD_INITIALIZE` 中）断言 `YY::Thunks::aways_null_try_get_<ApiName> == true`。若某用例遗漏 `Guard |= ...`，测试会**静默测到原生 API**：在 Win11 上原生行为可能与 fallback 期望恰好一致，用例假通过；只有换到旧系统才会失败。此断言把这种风险转为即时失败。
   - **`TEST_METHOD_CLEANUP` 恢复顺序**：若用例改过进程亲和性，必须**先** `SetProcessAffinityMask(系统掩码)` 恢复进程，**再**恢复线程亲和性。反序会导致 `SetThreadAffinityMask(系统掩码)` 因「线程掩码必须是进程掩码子集」而返回 `ERROR_INVALID_PARAMETER(87)` 并静默失败，污染后续用例。
   - 涉及全局状态（亲和性、CpuSet 选择）的用例，除 `TEST_METHOD_CLEANUP` 兜底外，还应在用例体末尾显式恢复到**进入时**的值，不依赖 cleanup 的执行时机。
   - 由此带来的硬约束：fallback 的入口条件只能是 `try_get_*` 解析失败，不得再用运行时版本号判断作为唯一开关，否则该分支永远无法被单测覆盖。
 - 若 fallback 仅为假装成功且无额外行为分支，可在需求已明确接受的前提下不补单元测试，但需要在需求/交付说明中明确原因。
 - NCrypt 相关接口：尽量按“每个 API 单独一个 `TEST_CLASS`”拆分，便于定位失败接口。
 - 单元测试代码可使用标准库；Thunks 核心实现需优先兼容更宽的 VC / Windows 版本范围。
+- **密码学/编码类 fallback 的预期值约定（KAT）**：当 fallback 需要复刻原生 API 的密码学或编码结果（如 `BCryptEncrypt` 的 `BCRYPT_PAD_NONE`）时，测试**不要求**与原生实现做运行时对拍，而是断言输出等于**事先离线算好的固定预期值**：固化一组固定密钥与固定输入（如内置 `BCRYPT_RSAFULLPRIVATE_BLOB`），用被测实现之外的独立工具（如 .NET `BigInteger.ModPow`）算出期望输出并写入测试常量，再逐字节断言。理由：预期值与机器/系统版本无关，在没有原生 `bcrypt.dll` 的旧系统上同样可执行；`LoadLibraryW` + `GetProcAddress` 取原生函数的对拍只在需要确认错误码/`*pcbResult` 等非密码学语义、且宿主确实提供原生导出时使用（旧系统上跳过并 `Logger::WriteMessage` 记录）。
+- **内部辅助函数不可直测**：位于 `bcrypt.hpp` 匿名命名空间的内部实现（如 `RsaModPow`）只能通过公开 API 间接覆盖，不得为了测试把它们提升到公共命名空间。
+- **`PAD_NONE` 类用例并入被测 API 既有测试类**：不为同一 API 的某个 flags 分支单开 `TEST_CLASS`（否则命名会变成 `BCryptEncryptPadNone` 这类非 API 名），而是在既有 `TEST_CLASS(BCryptEncrypt)` / `TEST_CLASS(BCryptDecrypt)` 内加 `TEST_METHOD(PAD_NONE...)`，便于按 API 定位失败。
+- **同时调用多个 thunk 时必须逐个开启守卫**：若用例同时调用 `CryptImportPublicKeyInfoEx2` 与 `BCryptEncrypt`，两个 API 的 `Guard |= YY::Thunks::aways_null_try_get_<ApiName>` 都必须设置；只设其中一个会让另一个 thunk 自定义的句柄对象（如 `BCryptKeyPair*`）传给原生 API，表现为 `STATUS_INVALID_HANDLE(0xC0000008)` 之类的伪失败。
+- **`const auto` 持有 `std::vector<BYTE>` 会退化为 `const BYTE*`**：`const auto _v = MakeVector();` 的 `_v.data()` 是 `const BYTE*`，无法隐式转换到 `PUCHAR`（C2664）。需要把数据交给 `_Inout_`/`_Out_` 缓冲区参数时必须写成 `auto _v = ...`，只读比较（如 `ToHexString`）才保留 `const`。
 - 对 NuGet 属性页、MSBuild targets、链接参数注入这类配置型功能，若缺少稳定自动化验证入口，可按特性文档明确声明“以人工测试为主”，但测试计划必须给出可执行的人工验证矩阵与观察点。
 
 ## 6. Code Review 准则
@@ -90,6 +98,8 @@
 - **原生语义探针要按参数矩阵穷举**：尤其要区分「句柄非法」与「Id 非法」的优先级，以及「缓冲区非法」与「句柄非法」的优先级——单点测试很容易把顺序判反。
 - **不要为了「对齐错误码」而自造常量**：先确认该错误码是否已在 Windows SDK 中定义（正确的宏名可能与自己设想的不同，例如 `ERROR_CPU_SET_INVALID` 而非 `ERROR_INVALID_CPU_SET`）。本项目已把 `WindowsTargetPlatformVersion` 固定为 Windows 10 SDK，并在 thunk 代码中无条件使用 `SYSTEM_CPU_SET_INFORMATION` 等 Win10-only 类型，因此**优先直接使用 SDK 宏，不要加 `#ifndef` 兜底**。
 - **不要假定「系统调用会替我校验参数」**：同一族系统 API 对同一种非法输入的错误码与副作用可能完全不同。实测 `SetProcessAffinityMask` 对越界位返回 `87`，而 `SetThreadGroupAffinity` 返回 `TRUE` 并静默放宽进程亲和性。凡是「委托系统调用校验」的设计，必须先按参数矩阵实测，不能靠 API 名称推断。
+- **对象构造路径必须补齐派生元数据**：凡 fallback 用「生成 / 导入 / 证书导入」等多条路径构造同一类对象（如 `bcrypt` 的 `BCryptKeyPair`），每条路径都必须填入后续实现依赖的派生字段（如 RSA 位长 `uBitLength`），不能只在 `BCryptGenerateKeyPair` 中记录。曾出现 `BCryptImportKeyPair` / `CryptImportPublicKeyInfoEx2` 漏填位长，导致导入句柄的尺寸探测返回 0、`BCRYPT_PAD_NONE` 必然失败。正确做法是把补齐动作收敛为一个内部辅助（如 `TryGetRsaKeyBitLength` 用 `CryptGetKeyParam(KP_KEYLEN)`），在所有构造路径末尾统一调用。
+- **静态分析基线**：MSBuild `/analyze` + CppCoreCheck 对 `bcrypt.hpp` 会产生多条 `C6101`（`_Out_` SAL 精度）与 `C28285`（SAL 表达式解析噪音），属既有基线，不作为阻塞项；但新增代码**不得**引入 `C6xxx` 内存安全/未校验输入类告警。负向用例中故意向带 `_Out_`/非空契约参数传 `nullptr`（如 `pcbResult`）会触发 `C6387`，属预期，需在用例注释中说明。
 - **必须按原生实测顺序实现校验**：校验顺序本身是可观测行为。CpuSet 族的实测顺序是「`Flags` → Id → 句柄」，其中 `count == 0` 的清除路径例外（先解析句柄）。发现顺序不一致时，应以实测为准，不能以「反正都失败」为由放过。
 - **不要凭 API 名称推断「跨进程能不能用」**：同一族 API 的跨进程能力差异很大。CpuSet 族实测全部支持跨进程：`SetThreadSelectedCpuSets(crossThread, ...)` 返回 `TRUE`、`GetProcessAffinityMask(跨进程句柄)` 成功、`Get/SetThreadGroupAffinity` 也能跨进程。曾被误判为「需要 `GetProcessIdOfThread`（Vista SP1+）因此不支持」，实际 `GetProcessIdOfThread` 在本项目有 thunk，且取目标进程掩码只需 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`。**判断跨进程可行性必须实测，不能看 API 版本号推断。**
 

@@ -357,3 +357,4 @@ MigrationBackup/
 /Lib
 /src/YY-Thunks.UnitTest/TestProject/Example/Win32/Static
 /src/YY-Thunks.UnitTest/TestProject/Example/x64/Static
+.github/.agent-build.json
