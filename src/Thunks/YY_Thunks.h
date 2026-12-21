@@ -218,6 +218,10 @@ namespace
         volatile ULONG_PTR pPipePeerPidPoolv1[2];
 
         volatile YY_ThunksCpuSetRecord CpuSetDefaultRecord;
+
+        // Windows Vista SP2 之前，用于模拟 BCRYPT_USE_SYSTEM_PREFERRED_RNG 的 BCRYPT_RNG_ALGORITHM 句柄。
+        // 句柄进程内全局共享，生命周期与进程一致，因此不主动关闭。
+        volatile PVOID hBCryptSystemPreferredRngAlgorithm;
     };
 
     // InterlockedCompareExchange128 在 x64 上要求目标 16 字节对齐（未对齐直接 #GP）。

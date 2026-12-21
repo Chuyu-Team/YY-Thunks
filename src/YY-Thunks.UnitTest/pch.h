@@ -85,6 +85,27 @@ public:
     }
 };
 
+template<typename T>
+class AutoRecoveryGuard
+{
+private:
+    T& bGuardAddress;
+    T bOldValue;
+
+public:
+    AutoRecoveryGuard(T& _bValue, const T& _bNewValue)
+        : bGuardAddress(_bValue)
+    {
+        bOldValue = bGuardAddress;
+        bGuardAddress = _bNewValue;
+    }
+
+    ~AutoRecoveryGuard()
+    {
+        bGuardAddress = std::move(bOldValue);
+    }
+};
+
 inline std::string ToHexString(const void* _pData, size_t _cbData)
 {
     std::string _szResult;

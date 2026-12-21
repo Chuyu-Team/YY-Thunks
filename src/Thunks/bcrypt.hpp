@@ -3753,10 +3753,11 @@ namespace YY::Thunks
     }
 #endif
 
-#if (YY_Thunks_Target < __WindowsNT6)
+#if (YY_Thunks_Target < __WindowsNT6_SP2)
 
     // 最低受支持的客户端	Windows Vista [桌面应用|UWP 应用]
     // 最低受支持的服务器	Windows Server 2008[桌面应用 | UWP 应用]
+    // BCRYPT_USE_SYSTEM_PREFERRED_RNG：Windows Vista SP2 开始支持。
     __DEFINE_THUNK(
     bcrypt,
     16,
@@ -3771,9 +3772,48 @@ namespace YY::Thunks
     {
         if (auto _pfnBCryptGenRandom = try_get_BCryptGenRandom())
         {
+#if (YY_Thunks_Target < __WindowsNT6_SP2)
+            if ((_fFlags & BCRYPT_USE_SYSTEM_PREFERRED_RNG) && _hAlgorithm == NULL && internal::GetSystemVersion() < __WindowsNT6_SP2)
+            {
+                // Windows Vista SP2 之前不支持 BCRYPT_USE_SYSTEM_PREFERRED_RNG，改为使用进程内共享的 RNG 算法句柄。
+                auto _pSharedData = GetYY_ThunksSharedData();
+                _hAlgorithm = (BCRYPT_ALG_HANDLE)_pSharedData->hBCryptSystemPreferredRngAlgorithm;
+                if (!_hAlgorithm)
+                {
+#if (YY_Thunks_Target < __WindowsNT6)
+                    const auto BCryptOpenAlgorithmProvider =  try_get_BCryptOpenAlgorithmProvider();
+                    const auto BCryptCloseAlgorithmProvider = try_get_BCryptCloseAlgorithmProvider();
+#endif // YY_Thunks_Target < __WindowsNT6
+                    if (!BCryptOpenAlgorithmProvider)
+                    {
+                        internal::RaiseStatus(STATUS_NOT_IMPLEMENTED);
+                        return STATUS_NOT_IMPLEMENTED;
+                    }
+
+                    LONG _Status = BCryptOpenAlgorithmProvider(&_hAlgorithm, BCRYPT_RNG_ALGORITHM, nullptr, 0);
+                    if (_Status < 0)
+                        return _Status;
+
+                    if (!_hAlgorithm)
+                        return STATUS_UNSUCCESSFUL;
+
+                    const auto _hLastRngAlgorithm = (BCRYPT_ALG_HANDLE)InterlockedCompareExchangePointer(&_pSharedData->hBCryptSystemPreferredRngAlgorithm, _hAlgorithm, nullptr);
+                    if (_hLastRngAlgorithm)
+                    {
+                        // 其他线程或模块已经创建，使用它并释放我们多创建的这个。
+                        BCryptCloseAlgorithmProvider(_hAlgorithm, 0);
+                        _hAlgorithm = _hLastRngAlgorithm;
+                    }
+                }
+
+                _fFlags &= ~BCRYPT_USE_SYSTEM_PREFERRED_RNG;
+            }
+#endif // YY_Thunks_Target < __WindowsNT6_SP2
+
             return _pfnBCryptGenRandom(_hAlgorithm, _pbBuffer, _cbBuffer, _fFlags);
         }
-            
+
+#if (YY_Thunks_Target < __WindowsNT6)
         if (_pbBuffer == nullptr)
             return STATUS_INVALID_PARAMETER;
         if (_cbBuffer == 0)
@@ -3804,6 +3844,10 @@ namespace YY::Thunks
             return STATUS_SUCCESS;
         else
             return STATUS_UNSUCCESSFUL;
+#else // YY_Thunks_Target >= __WindowsNT6
+        // Vista 以上系统一定存在 BCryptGenRandom。
+        return STATUS_NOT_IMPLEMENTED;
+#endif // YY_Thunks_Target >= __WindowsNT6
     }
 #endif
 

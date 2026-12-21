@@ -5,6 +5,8 @@
 
 #pragma comment(lib, "bcrypt.lib")
 
+EXTERN_C extern uint64_t g_uSystemVersion;
+
 CStringW GetStringHex(const BYTE* _pData, DWORD _cbData)
 {
     CStringW _szResult;
@@ -49,12 +51,29 @@ namespace bcrypt
 
         TEST_METHOD(BCRYPT_USE_SYSTEM_PREFERRED_RNG模式)
         {
-            UCHAR _Temp[15] = {};
-            long _Status = ::BCryptGenRandom(nullptr, _Temp, sizeof(_Temp), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-            Assert::IsTrue(_Status >= 0);
-            
-            const UCHAR _Temp2[15] = {};
-            Assert::IsFalse(memcpy(_Temp, _Temp2, sizeof(_Temp2)) == 0);
+            // Windows XP
+            {
+                UCHAR _Temp[15] = {};
+                long _Status = ::BCryptGenRandom(nullptr, _Temp, sizeof(_Temp), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+                Assert::IsTrue(_Status >= 0);
+
+                const UCHAR _Temp2[15] = {};
+                Assert::IsFalse(memcpy(_Temp, _Temp2, sizeof(_Temp2)) == 0);
+            }
+
+            // Windows Vista RTM
+            {
+                AutoRecoveryGuard<bool> _Guard0(YY::Thunks::aways_null_try_get_BCryptOpenAlgorithmProvider, false);
+                AutoRecoveryGuard<bool> _Guard1(YY::Thunks::aways_null_try_get_BCryptCloseAlgorithmProvider, false);
+                AutoRecoveryGuard<bool> _Guard2(YY::Thunks::aways_null_try_get_BCryptGenRandom, false);
+                AutoRecoveryGuard<uint64_t> _SustemVersionGuard(g_uSystemVersion, __WindowsNT6_SP1);
+
+                UCHAR _Temp[15] = {};
+                long _Status = ::BCryptGenRandom(nullptr, _Temp, sizeof(_Temp), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+                Assert::IsTrue(_Status >= 0);
+                const UCHAR _Temp2[15] = {};
+                Assert::IsFalse(memcpy(_Temp, _Temp2, sizeof(_Temp2)) == 0);
+            }
         }
 
         TEST_METHOD(BCryptOpen在关闭)
