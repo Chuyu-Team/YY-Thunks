@@ -1908,10 +1908,6 @@ namespace YY::Thunks
 
                 // 检测所需的缓冲区
                 auto _cbOutputBufferNeed = _cbInput;
-                if (!CryptDecrypt(hKey, NULL, _bFinal, 0, nullptr, &_cbOutputBufferNeed))
-                {
-                    return BCryptAlgorithm::CryptoErrorToNTStatus(GetLastError());
-                }
 
                 if (_pOutput)
                 {
